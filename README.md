@@ -11,7 +11,7 @@ Based on "Practical Real-Time Hex-Tiling" by Morten S. Mikkelsen (JCGT 2022). Th
 - **HexTile** (node `HexTile`): Color/texture tiling with luminance-weighted blending + optional height blend
 - **HexTile_Normal** (node `HexTile_Normal`, C++ class `HexTileNormal`): Normal map tiling with derivative-based blending (OpenGL/DirectX toggle)
 - **Height Blend**: Redshift OSL-style stochastic height blending with weight/delta controls
-- **Multi-version**: Nuke 15.1 and 16.0 support (separate builds)
+- **Multi-version**: Nuke 14.1, 15.1, 16.0 and 17.0 support (separate builds)
 
 ## Installation
 
@@ -19,13 +19,17 @@ Based on "Practical Real-Time Hex-Tiling" by Morten S. Mikkelsen (JCGT 2022). Th
 
 ```bash
 # Nuke 16.0
-cmake -G "Visual Studio 17 2022" -A x64 -B build
+cmake -G "Visual Studio 17 2022" -A x64 -B build -DNuke_DIR="C:/Program Files/Nuke16.0v6/cmake"
 cmake --build build --config Release
 
 # Nuke 15.1
 cmake -G "Visual Studio 17 2022" -A x64 -B build151 -DNuke_DIR="C:/Program Files/Nuke15.1v5/cmake"
 cmake --build build151 --config Release
 ```
+
+Always set `Nuke_DIR` to the Nuke version you are building for. Without it, CMake can pick up another installed Nuke (for example the newest one), and the resulting DLL fails to load in the version you wanted.
+
+Nuke 14.1v8 and 17.0v4 build the same way: change the version in the path and use a separate build folder.
 
 ### Deployment
 
@@ -36,7 +40,7 @@ build's POST_BUILD step copies the DLL into a per-version subfolder of that dire
 <VMT_NUKE_DEPLOY_DIR>/15.1/HexTile.dll   # built against Nuke 15
 ```
 (The version subfolder is chosen automatically from the NDK include path; only `15.1`
-and `16.0` are recognized.)
+and `16.0` are recognized; copy the DLLs for other versions by hand.)
 
 In a typical production tree the plugins live under a `texture/` folder with an `init.py`
 beside it that loads the right build per Nuke version:
@@ -102,7 +106,7 @@ TriangleGrid scale `2√3`.
 
 - Visual Studio 2022 (MSVC v143)
 - CMake 3.10+
-- Nuke 16.0v6 or 15.1v5
+- Nuke 14.1v8, 15.1v5, 16.0v6 or 17.0v4
 - Windows only
 
 ## License

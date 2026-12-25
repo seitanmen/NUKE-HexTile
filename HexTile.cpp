@@ -22,6 +22,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <vector>
 
 using namespace DD::Image;
 
@@ -151,12 +152,17 @@ static float softTwinThreshold(float a, float threshA, float threshB, float delt
 // Filtered sampling from a Nuke Tile with UV wrapping
 // ---------------------------------------------------------------------------
 
-static float sampleFiltered(const Tile& tile, Channel z,
+// ClampToTile: the tile covers less than the w x h area (a height input with a smaller
+// bounding box), so replicate its edge pixels. Tile row pointers are not range checked.
+template <bool ClampToTile>
+static float sampleFilteredT(const Tile& tile, Channel z,
                             float u, float v,
                             int w, int h,
                             int offX, int offY,
                             const Filter& filter)
 {
+    if (ClampToTile && (tile.w() <= 0 || tile.h() <= 0)) return 0.0f;
+
     u = fracf(u);
     v = fracf(v);
 
@@ -167,8 +173,11 @@ static float sampleFiltered(const Tile& tile, Channel z,
     if (filter.impulse()) {
         int ix = (int)floorf(px + 0.5f) % w; if (ix < 0) ix += w;
         int iy = (int)floorf(py + 0.5f) % h; if (iy < 0) iy += h;
-        const float* row = tile[z][iy + offY];
-        return row ? row[ix + offX] : 0.0f;
+        ix += offX;
+        iy += offY;
+        if (ClampToTile) { ix = tile.clampx(ix); iy = tile.clampy(iy); }
+        const float* row = tile[z][iy];
+        return row ? row[ix] : 0.0f;
     }
 
     int baseX = (int)floorf(px);
@@ -184,13 +193,21 @@ static float sampleFiltered(const Tile& tile, Channel z,
     const int MAX_TAPS = 32;
     float xFiltered[MAX_TAPS];
 
+    // Look each source row up once, not once per X column.
+    const float* rows[MAX_TAPS];
+    const int numRows = (cy.count < MAX_TAPS) ? cy.count : MAX_TAPS;
+    for (int iy = 0; iy < numRows; iy++) {
+        int srcY = ((baseY + cy.first + iy) % h + h) % h + offY;
+        if (ClampToTile) srcY = tile.clampy(srcY);
+        rows[iy] = tile[z][srcY];
+    }
+
     for (int ix = 0; ix < cx.count && ix < MAX_TAPS; ix++) {
-        int srcX = ((baseX + cx.first + ix) % w + w) % w;
+        int srcX = ((baseX + cx.first + ix) % w + w) % w + offX;
+        if (ClampToTile) srcX = tile.clampx(srcX);
         float ySum = 0.0f;
-        for (int iy = 0; iy < cy.count && iy < MAX_TAPS; iy++) {
-            int srcY = ((baseY + cy.first + iy) % h + h) % h;
-            const float* row = tile[z][srcY + offY];
-            float val = row ? row[srcX + offX] : 0.0f;
+        for (int iy = 0; iy < numRows; iy++) {
+            float val = rows[iy] ? rows[iy][srcX] : 0.0f;
             ySum += val * cy.array[iy * cy.delta];
         }
         xFiltered[ix] = ySum * cy.normalize;
@@ -201,6 +218,38 @@ static float sampleFiltered(const Tile& tile, Channel z,
         xSum += xFiltered[ix] * cx.array[ix * cx.delta];
     }
     return xSum * cx.normalize;
+}
+
+static inline float sampleFiltered(const Tile& tile, Channel z,
+                                   float u, float v,
+                                   int w, int h,
+                                   int offX, int offY,
+                                   const Filter& filter)
+{
+    return sampleFilteredT<false>(tile, z, u, v, w, h, offX, offY, filter);
+}
+
+static inline float sampleHeight(const Tile& tile, Channel z,
+                                 float u, float v,
+                                 int w, int h,
+                                 int offX, int offY,
+                                 const Filter& filter)
+{
+    const bool covered = tile.x() <= offX && tile.y() <= offY &&
+                         tile.r() >= offX + w && tile.t() >= offY + h;
+    return covered ? sampleFilteredT<false>(tile, z, u, v, w, h, offX, offY, filter)
+                   : sampleFilteredT<true>(tile, z, u, v, w, h, offX, offY, filter);
+}
+
+
+// The blend weights (and in HexTile_Normal the normal itself) are derived from R, G and B
+// together, so all three are read even when only some of them are requested. Otherwise a
+// channel requested on its own (node.sample(), a red-only Write) differs from the render.
+static ChannelSet withRGB(ChannelMask channels, Iop& input)
+{
+    ChannelSet need(channels);
+    if (input.channels().contains(Mask_RGB)) need += Mask_RGB;
+    return need;
 }
 
 
@@ -237,6 +286,8 @@ public:
 
     void        knobs(Knob_Callback f) override;
     void        _validate(bool for_real) override;
+    bool        hasHeight() const { return _heightWidth > 0 && _heightHeight > 0 && input(1); }
+    ChannelSet  inputChannels(ChannelMask channels);
     void        _request(int x, int y, int r, int t,
                          ChannelMask channels, int count) override;
     void        engine(int y, int x, int r,
@@ -294,6 +345,9 @@ void HexTile::_validate(bool for_real)
 {
     copy_info();
 
+    // Not in engine(): it builds a table shared by all render threads.
+    _filter.initialize();
+
     if (input0().node() == nullptr) {
         _inputWidth = 0;
         _inputHeight = 0;
@@ -350,6 +404,14 @@ void HexTile::_validate(bool for_real)
 
 // ---------------------------------------------------------------------------
 
+// Must cover everything engine() reads for the same `channels`.
+ChannelSet HexTile::inputChannels(ChannelMask channels)
+{
+    // With a height input the weights come from the height alone.
+    return hasHeight() ? ChannelSet(channels) : withRGB(channels, input0());
+}
+
+
 void HexTile::_request(int x, int y, int r, int t,
                        ChannelMask channels, int count)
 {
@@ -358,9 +420,9 @@ void HexTile::_request(int x, int y, int r, int t,
     input0().request(_inputOffsetX, _inputOffsetY,
                      _inputOffsetX + _inputWidth,
                      _inputOffsetY + _inputHeight,
-                     channels, count);
+                     inputChannels(channels), count);
 
-    if (_heightWidth > 0 && _heightHeight > 0 && input(1)) {
+    if (hasHeight()) {
         static_cast<Iop*>(input(1))->request(_heightOffsetX, _heightOffsetY,
                          _heightOffsetX + _heightWidth,
                          _heightOffsetY + _heightHeight,
@@ -379,15 +441,16 @@ void HexTile::engine(int y, int x, int r,
         return;
     }
 
+    const ChannelSet inChannels = inputChannels(channels);
     Tile tile(input0(),
               _inputOffsetX, _inputOffsetY,
               _inputOffsetX + _inputWidth,
               _inputOffsetY + _inputHeight,
-              channels);
+              inChannels);
     if (aborted()) return;
 
     Tile* heightTile = nullptr;
-    if (_heightWidth > 0 && _heightHeight > 0 && input(1)) {
+    if (hasHeight()) {
         heightTile = new Tile(*static_cast<Iop*>(input(1)),
                     _heightOffsetX, _heightOffsetY,
                     _heightOffsetX + _heightWidth,
@@ -397,14 +460,18 @@ void HexTile::engine(int y, int x, int r,
     }
     const bool useHeight = (heightTile != nullptr);
 
-    _filter.initialize();
-
-    const int MAX_CHANS = 64;
-    Channel chanList[MAX_CHANS];
-    int     numChans = 0;
-    for (Channel z = channels.first(); z != Chan_Black; z = channels.next(z)) {
-        if (numChans < MAX_CHANS) chanList[numChans++] = z;
+    std::vector<Channel> chanList;    // channels read from input 0
+    std::vector<float*>  outRows;     // where each one is written; null if not requested
+    for (Channel z = inChannels.first(); z != Chan_Black; z = inChannels.next(z)) {
+        chanList.push_back(z);
+        outRows.push_back(channels.contains(z) ? row.writable(z) : nullptr);
     }
+    const int numChans = (int)chanList.size();
+
+    std::vector<float> samples(3 * (size_t)numChans);
+    float* const s[3] = { samples.data(),
+                          samples.data() + numChans,
+                          samples.data() + 2 * (size_t)numChans };
 
     int idxR = -1, idxG = -1, idxB = -1;
     for (int i = 0; i < numChans; i++) {
@@ -473,7 +540,6 @@ void HexTile::engine(int y, int x, int r,
         float st3x = c3a * dx3 - c3b * dy3 + cen3x + h3x;
         float st3y = c3b * dx3 + c3a * dy3 + cen3y + h3y;
 
-        float s[3][MAX_CHANS];
         for (int i = 0; i < numChans; i++) {
             s[0][i] = sampleFiltered(tile, chanList[i], st1x, st1y,
                                      _inputWidth, _inputHeight,
@@ -493,7 +559,7 @@ void HexTile::engine(int y, int x, int r,
             for (int k = 0; k < 3; k++) {
                     float stu = (k == 0) ? st1x : (k == 1) ? st2x : st3x;
                     float stv = (k == 0) ? st1y : (k == 1) ? st2y : st3y;
-                    hv[k] = sampleFiltered(*heightTile, heightChan, stu, stv,
+                    hv[k] = sampleHeight(*heightTile, heightChan, stu, stv,
                                            _heightWrapW, _heightWrapH,
                                            _heightWrapOffX, _heightWrapOffY, _filter);
                 }
@@ -567,7 +633,8 @@ void HexTile::engine(int y, int x, int r,
         }
 
         for (int i = 0; i < numChans; i++) {
-            row.writable(chanList[i])[px] =
+            if (!outRows[i]) continue;
+            outRows[i][px] =
                 W[0] * s[0][i] + W[1] * s[1][i] + W[2] * s[2][i];
         }
     }
@@ -687,6 +754,8 @@ public:
 
     void        knobs(Knob_Callback f) override;
     void        _validate(bool for_real) override;
+    bool        hasHeight() const { return _heightWidth > 0 && _heightHeight > 0 && input(1); }
+    ChannelSet  inputChannels(ChannelMask channels);
     void        _request(int x, int y, int r, int t,
                          ChannelMask channels, int count) override;
     void        engine(int y, int x, int r,
@@ -742,6 +811,9 @@ void HexTileNormal::_validate(bool for_real)
 {
     copy_info();
 
+    // Not in engine(): it builds a table shared by all render threads.
+    _filter.initialize();
+
     if (input0().node() == nullptr) {
         _inputWidth = 0;
         _inputHeight = 0;
@@ -796,6 +868,15 @@ void HexTileNormal::_validate(bool for_real)
 }
 
 
+// Must cover everything engine() reads for the same `channels`.
+ChannelSet HexTileNormal::inputChannels(ChannelMask channels)
+{
+    // With a height input the weights come from the height alone; only the normal needs RGB.
+    const bool needRGB = !hasHeight() || (channels & Mask_RGB);
+    return needRGB ? withRGB(channels, input0()) : ChannelSet(channels);
+}
+
+
 void HexTileNormal::_request(int x, int y, int r, int t,
                               ChannelMask channels, int count)
 {
@@ -804,9 +885,9 @@ void HexTileNormal::_request(int x, int y, int r, int t,
     input0().request(_inputOffsetX, _inputOffsetY,
                      _inputOffsetX + _inputWidth,
                      _inputOffsetY + _inputHeight,
-                     channels, count);
+                     inputChannels(channels), count);
 
-    if (_heightWidth > 0 && _heightHeight > 0 && input(1)) {
+    if (hasHeight()) {
         static_cast<Iop*>(input(1))->request(_heightOffsetX, _heightOffsetY,
                          _heightOffsetX + _heightWidth,
                          _heightOffsetY + _heightHeight,
@@ -823,15 +904,16 @@ void HexTileNormal::engine(int y, int x, int r,
         return;
     }
 
+    const ChannelSet inChannels = inputChannels(channels);
     Tile tile(input0(),
               _inputOffsetX, _inputOffsetY,
               _inputOffsetX + _inputWidth,
               _inputOffsetY + _inputHeight,
-              channels);
+              inChannels);
     if (aborted()) return;
 
     Tile* heightTile = nullptr;
-    if (_heightWidth > 0 && _heightHeight > 0 && input(1)) {
+    if (hasHeight()) {
         heightTile = new Tile(*static_cast<Iop*>(input(1)),
                     _heightOffsetX, _heightOffsetY,
                     _heightOffsetX + _heightWidth,
@@ -841,14 +923,19 @@ void HexTileNormal::engine(int y, int x, int r,
     }
     const bool useHeight = (heightTile != nullptr);
 
-    _filter.initialize();
-
-    const int MAX_CHANS = 64;
-    Channel chanList[MAX_CHANS];
-    int     numChans = 0;
-    for (Channel z = channels.first(); z != Chan_Black; z = channels.next(z)) {
-        if (numChans < MAX_CHANS) chanList[numChans++] = z;
+    std::vector<Channel> chanList;    // channels read from input 0
+    std::vector<float*>  outRows;     // where each one is written; null if not requested
+    for (Channel z = inChannels.first(); z != Chan_Black; z = inChannels.next(z)) {
+        chanList.push_back(z);
+        outRows.push_back(channels.contains(z) ? row.writable(z) : nullptr);
     }
+    const int numChans = (int)chanList.size();
+
+    std::vector<float> samples(3 * (size_t)numChans);
+    float* const s[3] = { samples.data(),
+                          samples.data() + numChans,
+                          samples.data() + 2 * (size_t)numChans };
+    std::vector<float> out(numChans);
 
     int idxR = -1, idxG = -1, idxB = -1;
     for (int i = 0; i < numChans; i++) {
@@ -908,7 +995,6 @@ void HexTileNormal::engine(int y, int x, int r,
         float st3x = c3a * dx3 - c3b * dy3 + cen3x + h3x;
         float st3y = c3b * dx3 + c3a * dy3 + cen3y + h3y;
 
-        float s[3][MAX_CHANS];
         for (int i = 0; i < numChans; i++) {
             s[0][i] = sampleFiltered(tile, chanList[i], st1x, st1y,
                                      _inputWidth, _inputHeight,
@@ -925,7 +1011,6 @@ void HexTileNormal::engine(int y, int x, int r,
             {c1a, c1b}, {c2a, c2b}, {c3a, c3b}
         };
 
-        float out[MAX_CHANS];
         if (hasRGB) {
             float dx[3], dy[3];
             const float nzScale = 1.0f / 128.0f;
@@ -953,7 +1038,7 @@ void HexTileNormal::engine(int y, int x, int r,
                 for (int k = 0; k < 3; k++) {
                     float stu = (k == 0) ? st1x : (k == 1) ? st2x : st3x;
                     float stv = (k == 0) ? st1y : (k == 1) ? st2y : st3y;
-                    hv[k] = sampleFiltered(*heightTile, heightChan, stu, stv,
+                    hv[k] = sampleHeight(*heightTile, heightChan, stu, stv,
                                            _heightWidth, _heightHeight,
                                            _heightOffsetX, _heightOffsetY, _filter);
                 }
@@ -1012,7 +1097,7 @@ void HexTileNormal::engine(int y, int x, int r,
                 for (int k = 0; k < 3; k++) {
                     float stu = (k == 0) ? st1x : (k == 1) ? st2x : st3x;
                     float stv = (k == 0) ? st1y : (k == 1) ? st2y : st3y;
-                    hv[k] = sampleFiltered(*heightTile, heightChan, stu, stv,
+                    hv[k] = sampleHeight(*heightTile, heightChan, stu, stv,
                                            _heightWidth, _heightHeight,
                                            _heightOffsetX, _heightOffsetY, _filter);
                 }
@@ -1046,7 +1131,7 @@ void HexTileNormal::engine(int y, int x, int r,
         }
 
         for (int i = 0; i < numChans; i++) {
-            row.writable(chanList[i])[px] = out[i];
+            if (outRows[i]) outRows[i][px] = out[i];
         }
     }
 
